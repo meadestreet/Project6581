@@ -196,7 +196,7 @@ test('the batcher keeps ops in order with the register writes around them',()=>{
 test('the worklet processor applies ops at block start, in order with page writes, and reports stats',async()=>{
  const source=readFileSync(new URL('../src/residfp-worklet.js',import.meta.url),'utf8');
  const {default:sequencer}=await import('../src/sequencer-worklet-modules.js');
- assert.equal(sequencer.version,12);
+ assert.equal(sequencer.version,13);
  const messages=[];let Processor;
  const scope=vm.createContext({AudioWorkletProcessor:class{port={postMessage:m=>messages.push(m)}},sampleRate:48000,currentFrame:0,
   registerProcessor(_name,type){Processor=type}});
@@ -307,4 +307,18 @@ test('route Layer: layerGroup reaches the worklet, so Unison counts across SID 1
  const gated=new Set(pageLog.filter(([kind,r,v])=>kind==='write'&&r%32<21&&r%32%7===4&&(v&1)).map(([,r])=>r));
  assert.equal(gated.size,9);
  assert.equal(proxy.shadow.layerPoly[0].size,2);
+});
+
+test('with turns on, played notes go round the voices, each voice they leave is named, and an arp note stays on the last',()=>{
+ const gates=[],left=[];
+ const worklet=createWorkletNoteController({takeTurns:true,leaveVoice:voice=>left.push(voice),
+  write:(register,value)=>{if(register<21&&register%7===4&&value&1)gates.push(Math.floor(register/7))}});
+ const voice=makeVoices()[0];
+ const proxy=createNoteControllerProxy(op=>worklet.apply(structuredClone(op)),{voiceCount:1,unisonCount:1,mode:'mono',liveGetter:()=>voice});
+ proxy.syncLive();
+ for(const note of [60,62]){const token=proxy.noteOn(note,()=>voice,{chipMask:[0]});proxy.noteOff(note,token)}
+ assert.deepEqual([gates,left],[[0,1],[0]]);
+ const arp=worklet.play(64,{chipMask:[0]});worklet.release(64,arp.token);
+ assert.deepEqual([gates,left],[[0,1,1],[0]]);
+ assert.equal(worklet.takeStats().errors,0);
 });

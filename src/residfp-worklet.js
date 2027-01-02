@@ -499,7 +499,8 @@ class ReSidFpProcessor extends AudioWorkletProcessor {
       // Velocity plan V2: the worklet's controller sets SID 1–3 levels directly.
       setChipLevel:(chip,level)=>this.setChipLevel(chip,level),
       prepareVoices:voices=>this.prepareSynthVoices?.(voices),
-      unprepareVoices:()=>this.unprepareSynthVoices?.()
+      unprepareVoices:()=>this.unprepareSynthVoices?.(),
+      takeTurns:true,leaveVoice:voice=>this.leaveSynthVoice?.(voice)
     });
     return this.noteController;
   }
@@ -1072,7 +1073,7 @@ class ReSidFpProcessor extends AudioWorkletProcessor {
   }
   /**
    * SID 1–3: a note on a rested voice starts on time. Same cause as in drumVoices (the envelope's
-   * rate counter is never reset), but a patch can use all three voices, so they do not rotate:
+   * rate counter is never reset), but a patch can use all three voices, so they do not rotate here:
    * - Once a voice's release has ended it rests at AD and SR $00. Its counter then loops at the
    *   shortest period, ready for an attack 33 ms later. Envelope changes are kept for its next note.
    * - The gate is written with decay = attack and sustain 15, and the real AD and SR follow at the
@@ -1081,14 +1082,16 @@ class ReSidFpProcessor extends AudioWorkletProcessor {
    *   voice still held, decay 0 brings the counter to the shortest period, and its level stays at the
    *   sustain level. On a released one AD and SR $00 end the tail. Not with a slow attack: it swells
    *   from the tail before it, and from silence each note of a pad would stay 12 dB quieter.
-   * A live note on a voice that still sounds or releases can be late by up to 33 ms, as on the chip.
+   * - A played note that uses one voice goes to its SID's next one (UnisonSidController.nextSlots), and
+   *   the voice it leaves stops at once and rests until its next turn (leaveSynthVoice).
+   * Any other live note on a voice that still sounds or releases can be late by up to 33 ms, as on the chip.
    */
   synthVoices(e){
     const state=Array.from({length:DRUM_CHIP_START*3},()=>({}));
     const forget=()=>{
       // resting: the engine starts with AD and SR $00. gateFrame: the real AD and SR are still to come.
       // prepared: held with decay 0 until the arp's next note.
-      for(const voice of state)Object.assign(voice,{ad:0,sr:0,gate:false,resting:true,prepared:false,gateFrame:-1,gateOffFrame:0,restAt:Infinity});
+      for(const voice of state)Object.assign(voice,{ad:0,sr:0,control:0,gate:false,resting:true,prepared:false,gateFrame:-1,gateOffFrame:0,restAt:Infinity});
     };
     forget();
     const write=(index,offset,value)=>e.sid_write((index/3|0)*0x20+index%3*7+offset,value);
@@ -1109,6 +1112,14 @@ class ReSidFpProcessor extends AudioWorkletProcessor {
         voice.prepared=true;
         if(voice.gateFrame<0)write(index,5,voice.ad&0xf0);
       }
+    };
+    // Ending the envelope is not enough: it too waits for the rate counter, and the old note would sound
+    // on at its level for up to 33 ms under the new one. Without a wave the voice is silent at once.
+    this.leaveSynthVoice=index=>{
+      const voice=state[index];
+      if(!voice||voice.gate)return;
+      if(!voice.resting)rest(index);
+      write(index,4,voice.control&0x0e);
     };
     this.unprepareSynthVoices=()=>{
       state.forEach((voice,index)=>{
@@ -1138,6 +1149,7 @@ class ReSidFpProcessor extends AudioWorkletProcessor {
           if(voiceOffset===6&&voice.restAt!==Infinity)voice.restAt=Math.max(voice.restAt,restFrame(index));
           return;
         }
+        if(voiceOffset===4)voice.control=value;
         if(voiceOffset===4&&(value&1)!==(voice.gate?1:0)){
           if(value&1){
             const attack=voice.ad>>4,gateAd=attack<<4|attack,gateSr=0xf0|voice.sr&15;

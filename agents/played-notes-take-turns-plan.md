@@ -2,7 +2,7 @@
 
 Written 2027-01-01 · from `main` 0.218.0 (`ba7c40d`) · follows [synth-notes-on-time-plan.md](synth-notes-on-time-plan.md), whose decision 7 left these notes late.
 
-**Tier:** Standard. It changes how played notes start and end on some patches. No saved keys, presets or settings change. **Status: waiting for Edward's OK. No code before that, and no merge before he has listened.**
+**Tier:** Standard. It changes how played notes start and end on some patches. No saved keys, presets or settings change. **Approved by Edward, 2027-01-02. Built the same day, in one pull request, which is not merged before he has listened. Section 9 says what differs from the text below.**
 
 ## 1. Goal and scope
 
@@ -142,7 +142,7 @@ One pull request, `feat:` (minor version). Tests first: cases 1 to 5 below must 
 
 ## 7. Edward's decisions
 
-1. **Plan approved?** Waiting.
+1. **Plan approved** (Edward, 2027-01-02): always on, no setting.
 2. **After listening:** waiting.
 
 ## 8. Not established
@@ -150,3 +150,22 @@ One pull request, `feat:` (minor version). Tests first: cases 1 to 5 below must 
 - Nobody has listened. Measured with a steady test tone in Node, not with whole patches, and not in a browser, on the iPad or by MIDI.
 - Glide, wave steps, pitch envelopes, threaded render, velocity and route Layer were not measured with the new design. 175 existing tests of the controllers, the arps and the drums pass in the copy.
 - Whether poly patches gain from the same idea.
+
+## 9. As built (2027-01-02, *ran*)
+
+**Decision 4 was wrong, and with it the risk of higher peaks.** Ending a voice with `SR` and `AD` `$00` waits for its rate counter as well, so the old note sounded on at its full level for up to 33 ms under the new one, not for "a few milliseconds". On a trill that blurs two pitches and made the peak 6.3 dB higher. The voice left behind now also loses its wave (`leaveSynthVoice(voice)` in `src/residfp-worklet.js`, called through `leaveVoice` of the note controller), as `ReleaseSilencer` and C64 music routines do. `prepareSynthVoices`, which the arps use, is unchanged.
+
+| Check | `main` | As built |
+| --- | --- | --- |
+| The old pitch in the 30 ms after the next note starts, against its held level | -15 to -19 dB (background) | -12 to -14 dB; 0 dB before this was found |
+| `synth-notes:timing`, 1,309 notes: 48 and 44.1 kHz on the 6581, 48 kHz on the 8580 | 79 late at 48 kHz, all in the five new cases | none late |
+| Arp cases compared sample by sample | | 29 of 29 identical |
+| Chrome, 16 takes of the website's bass line: notes more than 12 ms from their usual place | 14 % | 3 % |
+| Chrome, 20 one-voice patches (two with an arp, switched on or off as saved), velocity 127: highest peak before the output guard | -5.1 dBFS | -5.0 dBFS |
+| The same: loudness | | -0.6 to +0.9 dB |
+
+- No trim needs a change. One patch rises by 2.9 dB (Tremolo Pulse Lead, to -6.3 dBFS), the others by 1.7 dB or less.
+- **T5's limit for the takes was too strict:** the worst note of a take is 9 to 15 ms from its usual place (6 to 33 ms on `main`), not under 5. The browser's timers that press the keys, and a 55 Hz wave of 18 ms, set that floor (*inferred*); the Node check, which has neither, stays within 2 ms.
+- **Legato** keeps a slide on the voice that sounds (`slidingSlotMap`). The first version lost that voice and would have left a note hanging; a test caught it.
+- A Mono patch with Voices 2 or more and Unison 1 also leaves voices free, but does not take turns (decision 3). Two factory patches are like that, both sound effects (Explosion Boom, Teleport).
+- No factory patch has glide, so glide was not heard or measured.
