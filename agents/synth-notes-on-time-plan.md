@@ -68,7 +68,7 @@ step n                                    next step - 37 ms         step n+1
 | 4 | A step too short for 37 ms is prepared as soon as the real values of decision 2 are written | Measured on time down to 47 ms steps |
 | 5 | A voice whose release has ended rests at `AD = 0`, `SR = 0` | Live notes on it start on time, with no delay added |
 | 6 | Nothing is prepared when the next step is a rest, or no note is held for it | The last note keeps its own release |
-| 7 | Live notes on a voice that still sounds stay late | No warning, and delaying them is worse to play |
+| 7 | Live notes on a voice that still sounds stay late. Since 2027-01-02 a note that uses one voice takes the SID's next one instead: [played-notes-take-turns-plan.md](played-notes-take-turns-plan.md) | No warning, and delaying them is worse to play |
 
 **Corrections to the handoff's outline**
 

@@ -110,7 +110,10 @@ export function createWorkletNoteController({write,startPitchEnvelope=()=>{},ret
  // Velocity plan V2: SID 1–3 levels from note-ons (the worklet's volume scaler).
  setChipLevel=()=>{},
  // Voices (0–8) the arps are about to play, and the end of that (synthVoices in residfp-worklet.js).
- prepareVoices=()=>{},unprepareVoices=()=>{}}){
+ prepareVoices=()=>{},unprepareVoices=()=>{},
+ // Played notes that use one voice go round their SID's three (UnisonSidController.nextSlots);
+ // leaveVoice(voice) then silences and rests the voice they leave.
+ takeTurns=false,leaveVoice=()=>{}}){
  let writes=0,controller=null,localTokens=0;
  const live=Array.from({length:LIVE_CHIPS},()=>null);
  const stats={ops:0,writes:0,errors:0,lastError:null};
@@ -120,7 +123,8 @@ export function createWorkletNoteController({write,startPitchEnvelope=()=>{},ret
   if(!values)throw new Error('note op: no live voice settings for SID '+(chip+1));
   return values;
  };
- const create=options=>new UnisonSidController((register,value)=>{writes++;write(register,value)},{...options,
+ const create=options=>new UnisonSidController((register,value)=>{writes++;write(register,value)},{...options,takeTurns,
+  onVoiceLeft:leaveVoice,
   onPitchStart:(slot,note,envelope,vibrato=null,glide=null)=>startPitchEnvelope({register:slotRegister(slot),baseFrequency:noteFrequency(note),
    points:envelope.points,interpolation:envelope.interpolation,end:envelope.end,...(envelope.steps?{steps:envelope.steps}:{}),...(vibrato?{vibrato}:{}),...(glide?{glide}:{})}),
   onPitchRetune:(slot,note,glide=null)=>retunePitchEnvelope({register:slotRegister(slot),baseFrequency:noteFrequency(note),...(glide?{glide}:{})}),
@@ -184,7 +188,7 @@ export function createWorkletNoteController({write,startPitchEnvelope=()=>{},ret
    const token=counted(()=>{
     const saved=controller.sequence;
     controller.sequence=WORKLET_TOKEN_BASE+localTokens++;
-    const value=controller.noteOn(note,liveGetter,{chipMask,layerChip,layerGroup});
+    const value=controller.noteOn(note,liveGetter,{chipMask,layerChip,layerGroup,sameVoice:true});
     // Page tokens keep counting where they were.
     controller.sequence=saved;
     return value;

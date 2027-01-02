@@ -330,3 +330,111 @@ test('previewSlots names the voices that noteOn then takes, once the note before
   }
  assert.ok(compared>500);
 });
+
+// ── Taking turns (agents/played-notes-take-turns-plan.md): a note that uses one voice goes to the
+// SID's next voice, which has rested. Only the worklet's controller switches it on. ──
+/** A controller that takes turns. `events` is what happened in order: ['on'|'off', slot] and ['left', slot]. */
+function takingTurns(options={}){
+ const writes=[],events=[],gates=new Map();
+ const sid=new UnisonSidController((register,value)=>{
+  writes.push([register,value]);
+  const offset=register%32;
+  if(offset>20||offset%7!==4)return;
+  const slot=Math.floor(register/32)*3+Math.floor(offset/7),gate=value&1;
+  if(gate!==(gates.get(slot)??0)){gates.set(slot,gate);events.push([gate?'on':'off',slot])}
+ },{takeTurns:true,onVoiceLeft:slot=>events.push(['left',slot]),...options});
+ const open=()=>[...gates].filter(([,gate])=>gate).map(([slot])=>slot);
+ const played=()=>events.filter(([kind])=>kind==='on').map(([,slot])=>slot);
+ return {sid,writes,events,open,played};
+}
+const oneSid=chip=>({chipMask:[chip]});
+
+test('one-voice notes go round the three voices of their SID, and the voice left behind is named once its gate is closed',()=>{
+ for(const mode of ['mono','legato'])for(const [route,first] of [[oneSid(0),0],[oneSid(1),3],[{chipMask:[0,1,2]},0],[{},0]]){
+  const {sid,events,open,played}=takingTurns({mode});
+  for(const note of [60,62,64,65]){const token=sid.noteOn(note,sound,route);sid.noteOff(note,token)}
+  assert.deepEqual(played(),[first,first+1,first+2,first]);
+  assert.deepEqual(events.slice(0,5),[['on',first],['off',first],['left',first],['on',first+1],['off',first+1]]);
+  assert.equal(events.filter(([kind])=>kind==='left').length,3);
+  assert.deepEqual(open(),[]);
+ }
+});
+
+test('a key pressed over a held one takes the next voice, and so does the held one when it comes back',()=>{
+ const {sid,events,open,played}=takingTurns({mode:'mono'});
+ const held=sid.noteOn(60,sound),over=sid.noteOn(67,sound);
+ assert.deepEqual(open(),[1]);
+ assert.deepEqual(events,[['on',0],['off',0],['left',0],['on',1]],'the gate closes before the voice is left');
+ sid.noteOff(67,over);
+ assert.deepEqual(open(),[2]);
+ sid.noteOff(60,held);
+ assert.deepEqual(open(),[]);
+ assert.deepEqual(played(),[0,1,2]);
+});
+
+test('Legato slides on the voice that sounds',()=>{
+ const {sid,open,played}=takingTurns({mode:'legato'});
+ sid.noteOff(60,sid.noteOn(60,sound));
+ const low=sid.noteOn(60,sound),high=sid.noteOn(67,sound);
+ assert.deepEqual(played(),[0,1]);
+ sid.noteOff(67,high);sid.noteOff(60,low);
+ assert.deepEqual(played(),[0,1]);
+ assert.deepEqual(open(),[]);
+});
+
+test('bend, pulse width and envelope edits reach the voice that sounds',()=>{
+ const {sid,writes}=takingTurns({mode:'mono'});
+ sid.noteOff(60,sid.noteOn(60,sound));
+ sid.noteOn(62,sound);// voice 1: registers 7 to 13
+ const voicesWritten=edit=>{writes.length=0;edit();return [...new Set(writes.map(([register])=>Math.floor(register/7)))]};
+ assert.deepEqual(voicesWritten(()=>sid.setPitchBend(2,[0])),[1]);
+ assert.deepEqual(voicesWritten(()=>sid.setPulse(0,20)),[1]);
+ assert.deepEqual(voicesWritten(()=>sid.setEnvelope({...sound,sustain:.3})),[1]);
+});
+
+test('a slow attack, an arp note, and a voice that another route holds stay on the voice played last',()=>{
+ const slow=takingTurns({mode:'mono'}),pad={...sound,attack:.1};
+ slow.sid.noteOff(60,slow.sid.noteOn(60,sound));
+ for(const note of [62,64]){const token=slow.sid.noteOn(note,pad);slow.sid.noteOff(note,token)}
+ assert.deepEqual(slow.played(),[0,0,0]);
+
+ const arp=takingTurns({mode:'mono'});
+ for(const note of [60,62]){const token=arp.sid.noteOn(note,sound,oneSid(0));arp.sid.noteOff(note,token)}
+ for(const note of [64,65]){const token=arp.sid.noteOn(note,sound,{...oneSid(0),sameVoice:true});arp.sid.noteOff(note,token)}
+ assert.deepEqual(arp.played(),[0,1,1,1]);
+
+ const routes=takingTurns({mode:'mono'});
+ routes.sid.noteOn(60,sound,{chipMask:[0,1,2]});routes.sid.noteOn(64,sound,oneSid(0));
+ assert.deepEqual(routes.open(),[0]);
+ assert.ok(!routes.events.some(([kind])=>kind==='left'));
+});
+
+test('patches whose notes need more voices, Duo and Poly make the same writes as without turns',()=>{
+ for(const options of [{mode:'mono',voiceCount:3,unisonCount:3},{mode:'mono',voiceCount:3},{mode:'legato',voiceCount:2,unisonCount:2},{mode:'duo',voiceCount:2},{mode:'poly',voiceCount:3},{mode:'poly',voiceCount:1}]){
+  const turns=takingTurns(options),plainWrites=[];
+  const plain=new UnisonSidController((register,value)=>plainWrites.push([register,value]),options);
+  for(const sid of [turns.sid,plain])for(const note of [60,62,64]){const token=sid.noteOn(note,sound,oneSid(0));sid.noteOff(note,token)}
+  assert.deepEqual(turns.writes,plainWrites,JSON.stringify(options));
+ }
+});
+
+test('a change of voices starts the round again; drum SIDs never take turns',()=>{
+ const {sid,played}=takingTurns({mode:'mono'});
+ for(const note of [60,62]){const token=sid.noteOn(note,sound);sid.noteOff(note,token)}
+ sid.configure({mode:'legato'});
+ sid.noteOff(64,sid.noteOn(64,sound));
+ assert.deepEqual(played(),[0,1,0]);
+ for(let hit=0;hit<2;hit++){const token=sid.noteOn(36,sound,{layerChip:3});sid.noteOff(36,token)}
+ assert.deepEqual(played().slice(3),[9,9]);
+});
+
+test('previewSlots names the voice that an arp note takes after played notes',()=>{
+ for(const route of [oneSid(0),{chipMask:[0,1,2]},{chipMask:[1],layerChip:1,layerGroup:[0,1,2]}]){
+  const {sid,played}=takingTurns({mode:'mono'});
+  for(const note of [60,62]){const token=sid.noteOn(note,sound,route);sid.noteOff(note,token)}
+  const preview=sid.previewSlots(route);
+  sid.noteOn(64,sound,{...route,sameVoice:true});
+  assert.deepEqual(preview,[played().at(-1)]);
+  assert.equal(played().at(-1)%3,1);
+ }
+});

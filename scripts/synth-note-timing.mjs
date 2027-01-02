@@ -50,6 +50,14 @@ const eachChip=options=>[0,1,2].map(chip=>({...options,id:options.id+'-sid'+(chi
 /** Live notes with a pause between them in which the voice's release ends and its counter comes to rest. */
 export const LIVE_TIMING_CASES=Object.freeze(Object.keys(SHAPES).filter(shape=>shape!=='long-release').map(shape=>
  ({id:'live-rested-'+shape,shape,arp:'live',duration:25,bpm:60,rate:1,notes:20})));
+/** Live notes that follow each other before the voice has rested: the SID's three voices take turns. */
+export const TURNS_TIMING_CASES=Object.freeze([
+ {id:'live-turns-bass-8th',shape:'bass',duration:80,bpm:112,rate:2},
+ {id:'live-turns-bass-16th',shape:'bass',duration:75,...STEP_16TH},
+ {id:'live-turns-long-release',shape:'long-release',duration:75,...STEP_16TH},
+ {id:'live-turns-no-gap',shape:'pluck',duration:100,bpm:112,rate:2},
+ {id:'live-turns-sid2',shape:'bass',duration:75,...STEP_16TH,route:'sid2',hear:1}
+].map(options=>({...options,arp:'live',notes:20})));
 /** What is checked. See renderSynthNotes for the fields. */
 export const SYNTH_TIMING_CASES=Object.freeze([
  ...Object.keys(SHAPES).flatMap(shape=>[100,75,50].map(duration=>phrase(shape+'-'+duration,shape,duration))),
@@ -62,13 +70,15 @@ export const SYNTH_TIMING_CASES=Object.freeze([
  ...eachChip(phrase('route-layer','bass',75,STEP_16TH,{route:'layer',voices:3,unison:3})),
  {id:'root-arp',shape:'bass',arp:'root',...STEP_16TH},
  {id:'root-arp-chord',shape:'bass',arp:'root',chord:true,...STEP_16TH},
- ...LIVE_TIMING_CASES
+ ...LIVE_TIMING_CASES,
+ ...TURNS_TIMING_CASES
 ]);
 
 /**
  * Renders one arp phrase through the messages the page sends.
  *   shape          a key of SHAPES
- *   duration       Game Arp step length in percent (the Root Arp's is always the whole step)
+ *   duration       note length in percent of the step: Game Arp (25 to 100) and live notes (the Root
+ *                  Arp's is always the whole step)
  *   bpm, rate      tempo and steps per beat
  *   rests          Game Arp steps (1-based, of 16) without a note
  *   arp            'game'; 'root' for the Root Arp alone (chord: it plays a major chord); 'live' for
@@ -77,7 +87,8 @@ export const SYNTH_TIMING_CASES=Object.freeze([
  *   voices, unison the patch's Voices and Unison
  *   hear           the one melodic SID that is not muted (0–2); null hears all
  *   source         worklet source to play instead of src/residfp-worklet.js (to compare versions)
- * Returns {pcm (Int16Array, mono), steps (those that sound, counted from 0), frameOfStep(n), stepMs}.
+ * Returns {pcm (Int16Array, mono), steps (those that sound, counted from 0), frameOfStep(n), stepMs,
+ * notes (the MIDI note of every step)}.
  */
 export async function renderSynthNotes({wasmBytes,shape,duration=100,bpm=120,rate=4,rests=[],arp='game',chord=false,route='sid1',
  voices=1,unison=1,hear=null,model=6581,notes=NOTES,sampleRate=SAMPLE_RATE,source}){
@@ -100,7 +111,7 @@ export async function renderSynthNotes({wasmBytes,shape,duration=100,bpm=120,rat
  const rootArp=arp==='root';
  const transport=createTransportState();
  transport.set({masterBpm:bpm,arp:{rate,pattern:'up'},notes:{held:rootArp&&!chord?[NOTE,NOTE+NOTE_STEP]:[NOTE]},
-  game:{rate,sequence:{length:16,steps:Array.from({length:16},(_,i)=>({offset:i%2*NOTE_STEP,gate:!rests.includes(i+1),duration}))}}});
+  game:{rate,sequence:{length:16,steps:Array.from({length:16},(_,i)=>({offset:i%2*NOTE_STEP,gate:!rests.includes(i+1),duration:live?100:duration}))}}});
  const mirror=createMirrorSender(post);
  mirror.reset();mirror.syncTransport(transport.getState());
 
@@ -135,7 +146,7 @@ export async function renderSynthNotes({wasmBytes,shape,duration=100,bpm=120,rat
  const pcm=new Int16Array(chunks.reduce((sum,chunk)=>sum+chunk.length,0));
  let offset=0;for(const chunk of chunks){pcm.set(chunk,offset);offset+=chunk.length}
  const steps=Array.from({length:notes},(_,n)=>n).filter(n=>arp!=='game'||!rests.includes(n%16+1));
- return {pcm,steps,frameOfStep,stepMs:stepFrames*1000/sampleRate};
+ return {pcm,steps,frameOfStep,stepMs:stepFrames*1000/sampleRate,notes:Array.from({length:notes},(_,n)=>NOTE+n%2*NOTE_STEP)};
 }
 
 /**

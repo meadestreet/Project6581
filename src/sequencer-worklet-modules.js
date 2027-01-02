@@ -120,7 +120,7 @@ export function sequencerSelfTest(){
 }
 
 const api=Object.freeze({
- version:12,
+ version:13,
  arpStep,gameStep,drumStep,
  createTransportState,applyTransportPatch,defaultTransport,
  activeNotes,arpNotes,resolveNote,drumSequence,arpStepMs,gameStepMs,

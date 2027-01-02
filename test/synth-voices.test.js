@@ -4,16 +4,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync,existsSync} from 'node:fs';
 import {loadWorklet} from '../scripts/drum-sequence-node-render.mjs';
-import {measureNoteTiming,SYNTH_TIMING_CASES} from '../scripts/synth-note-timing.mjs';
+import {measureNoteTiming,renderSynthNotes,SYNTH_TIMING_CASES} from '../scripts/synth-note-timing.mjs';
 import {hitOnTime} from '../scripts/drum-hit-timing.mjs';
 
 const RATE=48000,BLOCK=128,SAW=0x20;
+/** Notes played one into the next. */
+const STEADY_LINE=Object.freeze({shape:'bass',arp:'live',duration:100,bpm:112,rate:2,notes:16});
 function setup(){
  const {node,scope}=loadWorklet({sampleRate:RATE});
  const writes=[];
  const engine={sid_write:(register,value)=>writes.push([register,value]),sid_init:()=>1,sid_reset(){}};
  const e=node.synthVoices(node.trackReleases(engine));
- return {e,writes,prepare:voices=>node.prepareSynthVoices(voices),unprepare:()=>node.unprepareSynthVoices(),at(ms){scope.currentFrame=Math.ceil(ms*RATE/1000/BLOCK)*BLOCK;node.runSynthVoices()},
+ return {e,writes,prepare:voices=>node.prepareSynthVoices(voices),unprepare:()=>node.unprepareSynthVoices(),leave:voice=>node.leaveSynthVoice(voice),at(ms){scope.currentFrame=Math.ceil(ms*RATE/1000/BLOCK)*BLOCK;node.runSynthVoices()},
   nextBlock(){scope.currentFrame+=BLOCK;node.runSynthVoices()}};
 }
 const reg=(voice,offset)=>Math.floor(voice/3)*0x20+voice%3*7+offset;
@@ -120,6 +122,23 @@ test('a released voice is got ready by ending its tail; voices not named are lef
  assert.deepEqual(envelopes(writes,1).now,[0x28,0x84]);
 });
 
+test('a voice that a played note leaves stops at once: no wave, and it rests whatever its attack',()=>{
+ for(const ad of [0x28,0xa8]){
+  const {e,writes,at,leave}=setup();
+  noteOn(e,2,{ad});at(50);noteOff(e,2);leave(2);
+  assert.deepEqual(envelopes(writes,2).now,[0,0]);
+  assert.equal(writes.filter(([register])=>register===reg(2,4)).at(-1)[1]&0xf1,0);
+  noteOn(e,2,{ad});
+  assert.equal(writes.at(-1)[1],SAW|1,'its next turn has its wave again');
+ }
+});
+
+test('a voice whose gate is open is not left',()=>{
+ const {e,writes,leave}=setup();
+ noteOn(e,0);const sent=writes.length;leave(0);
+ assert.equal(writes.length,sent);
+});
+
 test('a voice with an attack longer than the delay is left as it is: its next note swells from the tail',()=>{
  const {e,writes,at,prepare}=setup();
  for(const [voice,ad] of [[0,0x38],[1,0x48],[2,0xa8],[3,0xa8]])noteOn(e,voice,{ad});
@@ -161,10 +180,29 @@ test('sid_init and sid_reset forget what was playing',()=>{
 // ── Rendered: the real processor and engine (skipped without the WASM) ──
 const wasmPath=new URL('../dist/residfp.wasm',import.meta.url);
 const skip=!existsSync(wasmPath)&&'needs dist/residfp.wasm';
+/** How strong one pitch is in 15 ms of sound (long enough to tell notes a whole tone apart). */
+function pitchLevel(pcm,from,midi){
+ const length=Math.round(0.015*RATE),turn=2*Math.PI*440*2**((midi-69)/12)/RATE;
+ let cosine=0,sine=0;
+ for(let i=0;i<length;i++){
+  const sample=pcm[from+i]*(0.5-0.5*Math.cos(2*Math.PI*i/length));
+  cosine+=sample*Math.cos(turn*i);sine+=sample*Math.sin(turn*i);
+ }
+ return Math.hypot(cosine,sine);
+}
+test('rendered: the note before stops when a played note starts, and does not sound on under it',{skip},async()=>{
+ const {pcm,steps,frameOfStep,notes}=await renderSynthNotes({wasmBytes:readFileSync(wasmPath),...STEADY_LINE});
+ const ms=value=>Math.round(value*RATE/1000);
+ for(const n of steps.slice(1)){
+  const held=pitchLevel(pcm,frameOfStep(n)-ms(25),notes[n-1]),after=pitchLevel(pcm,frameOfStep(n)+ms(3),notes[n-1]);
+  // Left to its release, it kept its whole level for up to 33 ms.
+  assert.ok(after<held*0.35,'note '+n+': the one before is at '+(20*Math.log10(after/held)).toFixed(1)+' dB');
+ }
+});
 for(const {id,...options} of SYNTH_TIMING_CASES){
  test('rendered: notes start on their step: '+id,{skip},async()=>{
   const onsets=await measureNoteTiming({wasmBytes:readFileSync(wasmPath),...options});
-  // Before synthVoices most of these notes were about 33 ms late.
+  // Before synthVoices, and before played notes took turns, most of these were about 33 ms late.
   assert.ok(onsets.length>=20);
   assert.deepEqual(onsets.filter(onset=>!hitOnTime(onset)),[]);
  });

@@ -1,4 +1,4 @@
-import {SidRegisters} from './sid-registers.js?v=__BUILD_ID__';
+import {SidRegisters,closestRate} from './sid-registers.js?v=__BUILD_ID__';
 import {SID_CHIP_COUNT,isDrumChip,layerShape} from './sid-engines.js?v=__BUILD_ID__';
 import {glideMilliseconds,normalizePitchVibrato,vibratoCommand} from './pitch-vibrato.js?v=__BUILD_ID__';
 import {clampVelocity,FULL_VELOCITY} from './velocity-curve.js?v=__BUILD_ID__';
@@ -7,6 +7,9 @@ import {waveStepsCommand} from './drum-wave-steps.js?v=__BUILD_ID__';
 
 /** Melodic SIDs whose volume follows velocity (drum chips take velocity per hit, as lane level). */
 const MELODIC_CHIPS=3;
+const VOICES_PER_CHIP=3;
+/** Slower attacks swell from the tail before them: they stay on one voice. LAST_PREPARED_ATTACK in src/residfp-worklet.js, which cannot be imported, is the same rate. */
+const LAST_TURN_ATTACK_RATE=3;
 
 /** Sent with a pitch start when the voice has no envelope: holds the played pitch. */
 const FLAT_PITCH_ENVELOPE=Object.freeze({enabled:false,interpolation:'linear',end:'hold',points:Object.freeze([Object.freeze({ms:0,semitones:0})])});
@@ -17,7 +20,10 @@ const FLAT_PITCH_ENVELOPE=Object.freeze({enabled:false,interpolation:'linear',en
 export class UnisonSidController {
  constructor(write,{voiceCount=1,unisonCount=1,mode='mono',detune=0,velocityAmount=1,onPitchStart=()=>{},onPitchStop=()=>{},onPitchRetune=()=>{},onDrumNoteEvicted=()=>{},
   // Velocity plan V2: a melodic SID's level (0..1) changed at a note-on; the caller scales its volume.
-  onChipLevel=()=>{}}={}){
+  onChipLevel=()=>{},
+  // A note that uses one voice goes to its SID's next one (nextSlots); onVoiceLeft(slot) then ends and
+  // rests the voice before it. Only the worklet can do that, so only its controller takes turns.
+  takeTurns=false,onVoiceLeft=()=>{}}={}){
   this.chips=Array.from({length:SID_CHIP_COUNT},(_,chip)=>new SidRegisters((reg,value)=>write(chip*0x20+reg,value)));
   this.onPitchStart=onPitchStart;this.onPitchStop=onPitchStop;this.onPitchRetune=onPitchRetune;
   this.slotPitchOffset=[];
@@ -27,6 +33,9 @@ export class UnisonSidController {
   this.chipLastNote=[];this.slotGlide=[];this.sounding=new Set();
   this.onDrumNoteEvicted=onDrumNoteEvicted;
   this.onChipLevel=onChipLevel;
+  this.takeTurns=takeTurns;this.onVoiceLeft=onVoiceLeft;
+  // Per melodic SID, the slot of its last one-voice note.
+  this.lastVoice=[];
   // Velocity level per gated voice slot; the last level sent per melodic SID (null: none yet,
   // so the first note on a SID always sends one, whatever another controller left there).
   this.slotLevels=createSlotLevels();this.chipLevelSent=new Array(MELODIC_CHIPS).fill(null);
@@ -53,7 +62,7 @@ export class UnisonSidController {
    if(changed)this.setLiveDetune(cents);
    return;
   }
-  this.panic();
+  this.panic();this.lastVoice=[];
   this.voiceCount=count;this.unisonCount=layers;this.mode=assignment;
   this.detune=cents;this.liveDetune=cents;
  }
@@ -213,7 +222,7 @@ export class UnisonSidController {
   poly.set(note,{token,index:slotIndex,slots,slotMap,velocity,getter:this.trigger(slots,note,getter,velocity)});
   return token;
  }
- noteOnLayer(chip,note,settings,chipMask,drumSlot=null,velocity=FULL_VELOCITY,layerGroup=null){
+ noteOnLayer(chip,note,settings,chipMask,drumSlot=null,velocity=FULL_VELOCITY,layerGroup=null,sameVoice=false){
   if(!Number.isInteger(chip)||chip<0||chip>=SID_CHIP_COUNT)throw new RangeError('layer chip');
   const token=++this.sequence;
   const getter=typeof settings==='function'?settings:()=>settings;
@@ -237,8 +246,8 @@ export class UnisonSidController {
    }
    // Mono: a new key while one is held counts as overlapping for Legato glide.
    if(prior){this.glideOverlap=true;this.releaseLayerStack(chip);}
-   const slots=this.stackSlots(0,slotMap,size);
-   const applied=this.trigger(slots,note,getter,velocity,spread);
+   const slots=this.nextSlots(this.stackSlots(0,slotMap,size),slotMap,getter,sameVoice);
+   const applied=this.triggerNext(slots,note,getter,velocity,spread);
    this.layerStacks[chip]={note,token,slotMap,slots,spread,velocity,getter:applied};
    return token;
   }
@@ -262,7 +271,8 @@ export class UnisonSidController {
   const plan=layer?this.layerPlan(chip,layerGroup):null;
   const slotMap=plan?plan.slotMap:this.buildSlotMap(chip!==null&&!chipMask?.length?[chip]:chipMask);
   const size=plan?plan.perSid:this.unisonCount;
-  if(this.mode==='mono'||this.mode==='legato')return this.stackSlots(0,slotMap,size);
+  // The arps ask, and their notes stay on the voice played last (sameVoice).
+  if(this.mode==='mono'||this.mode==='legato')return this.nextSlots(this.stackSlots(0,slotMap,size),slotMap,null,true);
   const capacity=plan?plan.capacity:this.capacityFor(slotMap);
   const others=[...(chip===null?this.polyNotes:this.layerPoly[chip]).values()].filter(entry=>entry.token!==releasingToken);
   if(others.length>=capacity)return [];
@@ -307,14 +317,15 @@ export class UnisonSidController {
   * no register uses it yet (velocity plan V1; V2 sets the chip volume from it).
   * layerGroup: with layerChip, the whole layer (route Layer: SID 1–3); Unison and Voices then
   * count across it (layerPlan). Without it, layerChip plays the full Unison on that SID.
+  * sameVoice: an arp note; it does not take turns (nextSlots).
   */
- noteOn(note,settings,{chipMask=null,layerChip=null,drumSlot=null,velocity=FULL_VELOCITY,layerGroup=null}={}){
+ noteOn(note,settings,{chipMask=null,layerChip=null,drumSlot=null,velocity=FULL_VELOCITY,layerGroup=null,sameVoice=false}={}){
   if(!Number.isFinite(note))throw new RangeError('MIDI note');
   velocity=clampVelocity(velocity);
   const isolated=Number.isInteger(layerChip)?layerChip:
    (Array.isArray(chipMask)&&chipMask.length===1?chipMask[0]:null);
   if(Number.isInteger(isolated)&&isolated>=0&&isolated<SID_CHIP_COUNT){
-   return this.noteOnLayer(isolated,note,settings,chipMask,drumSlot,velocity,Number.isInteger(layerChip)?layerGroup:null);
+   return this.noteOnLayer(isolated,note,settings,chipMask,drumSlot,velocity,Number.isInteger(layerChip)?layerGroup:null,sameVoice);
   }
   const token=++this.sequence;
   const getter=typeof settings==='function'?settings:()=>settings;
@@ -324,13 +335,13 @@ export class UnisonSidController {
    this.held=this.held.filter(pitch=>pitch!==note);this.held.push(note);
    this.monoTokens.set(note,{token,getter,slotMap,velocity});
    if(this.mode==='legato'&&this.current!==null){
-    this.current=note;this.currentToken=token;this.settings=getter;this.currentSlotMap=slotMap;
-    this.retuneSlots(this.stackSlots(0,slotMap),note,{legato:true});
+    this.current=note;this.currentToken=token;this.settings=getter;this.currentSlotMap=this.slidingSlotMap(slotMap);
+    this.retuneSlots(this.stackSlots(0,this.currentSlotMap),note,{legato:true});
    }else{
     if(this.current!==null)this.glideOverlap=true;
     this.releaseVoices();
-    this.current=note;this.currentToken=token;this.currentSlotMap=slotMap;
-    this.settings=this.trigger(this.stackSlots(0,slotMap),note,getter,velocity);
+    this.current=note;this.currentToken=token;
+    this.settings=this.triggerMono(slotMap,note,getter,velocity,sameVoice);
    }
    return token;
   }
@@ -341,6 +352,37 @@ export class UnisonSidController {
   const slots=this.stackSlots(index,slotMap);
   this.polyNotes.set(note,{token,index,slots,slotMap,velocity,getter:this.trigger(slots,note,getter,velocity)});
   return token;
+ }
+ /**
+  * The slots a Mono or Legato note plays. After a note a voice needs its whole release and about 60 ms
+  * more before its next attack starts on time (the SID's envelope delay, up to 33 ms). So a note that
+  * uses one voice, with nothing else on its SID's other two, goes to the next of the three. It stays on
+  * the voice played last when `sameVoice` (an arp gets that voice ready itself), with a slow attack, and
+  * when a note of another route still holds that voice. Call it once the note before is released.
+  */
+ nextSlots(slots,slotMap,getter,sameVoice=false){
+  const chip=Math.floor(slots[0]/VOICES_PER_CHIP),last=this.lastVoice[chip];
+  if(!this.takeTurns||slotMap.length!==1||chip>=MELODIC_CHIPS||last===undefined)return slots;
+  if(sameVoice||this.sounding.has(last)||closestRate(getter(slots[0]).attack??0.01)>LAST_TURN_ATTACK_RATE)return [last];
+  return [chip*VOICES_PER_CHIP+(last+1)%VOICES_PER_CHIP];
+ }
+ /** trigger() for the slots from nextSlots: names the voice they leave, and remembers the one they take. */
+ triggerNext(slots,note,getter,velocity,spread=null){
+  const chip=Math.floor(slots[0]/VOICES_PER_CHIP),last=this.lastVoice[chip],one=slots.length===1;
+  if(this.takeTurns&&one&&last!==undefined&&last!==slots[0])this.onVoiceLeft(last);
+  this.lastVoice[chip]=one?slots[0]:undefined;
+  return this.trigger(slots,note,getter,velocity,spread);
+ }
+ /** A Legato slide stays on the voice that sounds, whichever of its SID's three that is. */
+ slidingSlotMap(slotMap){
+  const now=this.currentSlotMap,chipOf=map=>Math.floor(map[0]/VOICES_PER_CHIP);
+  return slotMap.length===1&&now?.length===1&&chipOf(now)===chipOf(slotMap)?now:slotMap;
+ }
+ /** Starts the current Mono or Legato note; currentSlotMap then names the voice it took. */
+ triggerMono(slotMap,note,getter,velocity,sameVoice=false){
+  const slots=this.nextSlots(this.stackSlots(0,slotMap),slotMap,getter,sameVoice);
+  this.currentSlotMap=slotMap.length===1?slots:slotMap;
+  return this.triggerNext(slots,note,getter,velocity);
  }
  releaseVoices(){
   if(this.current===null)return;
@@ -362,13 +404,12 @@ export class UnisonSidController {
    if(this.current!==note||this.currentToken!==owner.token)return;
    if(this.held.length){
     const fallback=this.held[this.held.length-1],next=this.monoTokens.get(fallback);
-    this.currentSlotMap=next.slotMap;
     if(this.mode==='legato'){
-     this.current=fallback;this.currentToken=next.token;this.settings=next.getter;
-     this.retuneSlots(this.stackSlots(0,next.slotMap),fallback,{legato:true});
+     this.currentSlotMap=this.slidingSlotMap(next.slotMap);this.current=fallback;this.currentToken=next.token;this.settings=next.getter;
+     this.retuneSlots(this.stackSlots(0,this.currentSlotMap),fallback,{legato:true});
     }else{
      this.glideOverlap=true;this.releaseVoices();this.current=fallback;this.currentToken=next.token;
-     this.settings=this.trigger(this.stackSlots(0,next.slotMap),fallback,next.getter,next.velocity);
+     this.settings=this.triggerMono(next.slotMap,fallback,next.getter,next.velocity);
     }
    }else this.releaseVoices();
    return;
