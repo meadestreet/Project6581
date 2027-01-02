@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {seqReadoutText,formatOffset} from '../src/ui2/page-seq.js';
+import {seqReadoutText,formatOffset,mountSeqPage} from '../src/ui2/page-seq.js';
+import {createFakeDocument} from './fixtures/ui2-fake-dom.mjs';
 
 const read=path=>readFileSync(new URL('../'+path,import.meta.url),'utf8');
 
@@ -28,4 +29,21 @@ test('SEQ page adopts every #playPanel control and re-skins the steps after each
  // Dimmed faders, readable text (Edward, 2026-12-31; the whole step was dimmed before).
  assert.match(read('src/ui2/pages.css'),/\.seq-step\.is-inactive \.ss-fader__slot[^{}]*\{opacity:\.35/);
  assert.match(page,/if\(inactive\)cell\.setAttribute\('inert',''\);else cell\.removeAttribute\('inert'\)/,'inactive steps cannot be touched or focused');
+});
+
+test('the On and Sync lights follow a preset load, which writes their checkboxes without a change event',()=>{
+ const doc=createFakeDocument();
+ const panel=doc.createElement('div');panel.id='playPanel';
+ panel.querySelector=()=>null;panel.prepend=node=>panel.insertBefore(node,panel.children[0]);
+ const grid=doc.createElement('div');grid.id='seqGrid';
+ const boxes=['arpOn','gameArpOn','arpSync'].map(id=>{
+  const box=doc.createElement('input');box.id=id;box.type='checkbox';box.checked=true;return box;
+ });
+ panel.append(grid,...boxes);doc.body.append(panel);
+ const {element}=mountSeqPage(doc,{win:{requestAnimationFrame:fn=>fn()},onHelp(){}});
+ const lights=()=>element.findAll(node=>node.hasAttribute('aria-pressed')).map(node=>node.getAttribute('aria-pressed'));
+ assert.deepEqual(lights(),['true','true','true']);
+ for(const box of boxes)box.checked=false;
+ grid.dispatchEvent(new Event('seq-steps-rendered'));
+ assert.deepEqual(lights(),['false','false','false']);
 });
