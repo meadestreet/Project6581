@@ -52,7 +52,7 @@ export function mountSeqPage(doc=globalThis.document,{win=globalThis.window,onHe
   const box=$(id);
   if(!box)return null;
   const l=mountLedToggle(box,{label,name,doc});
-  return {element:l.element,box};
+  return {element:l.element,box,refresh:l.refresh};
  };
  const button=(id,label)=>{
   const b=$(id);
@@ -109,7 +109,9 @@ export function mountSeqPage(doc=globalThis.document,{win=globalThis.window,onHe
  panel.prepend(page);
 
  const allReadouts=[...readouts,...gameReadouts].filter(Boolean);
- const refreshReadouts=()=>allReadouts.forEach(r=>r.refresh());
+ // A preset load writes the checkboxes, like the selects, without a change event.
+ const refreshed=[rootOn,gameOn,sync,...allReadouts].filter(Boolean);
+ const refreshControls=()=>refreshed.forEach(control=>control.refresh());
 
  /** Fader skins on each step's pitch and length (cells and their order stay v1's). */
  function skinSteps(){
@@ -134,14 +136,14 @@ export function mountSeqPage(doc=globalThis.document,{win=globalThis.window,onHe
    cell.setAttribute('role','group');
    cell.setAttribute('aria-label','Step '+(index+1)+(inactive?', not in use':''));
   }
-  refreshReadouts();
+  refreshControls();
  }
  grid.addEventListener('seq-steps-rendered',skinSteps);
- // Editing a step sets Pattern to Custom without an event: refresh the readouts.
- for(const type of ['input','click'])grid.addEventListener(type,refreshReadouts);
+ // Editing a step sets Pattern to Custom without an event: refresh the controls.
+ for(const type of ['input','click'])grid.addEventListener(type,refreshControls);
  // Other controls also set Pattern or Steps silently (e.g. Steps 16 → Custom).
  // Some of those writes happen after the event, so refresh again on the next frame.
- const later=()=>{refreshReadouts();(win?.requestAnimationFrame??(fn=>setTimeout(fn,16)))(refreshReadouts)};
+ const later=()=>{refreshControls();(win?.requestAnimationFrame??(fn=>setTimeout(fn,16)))(refreshControls)};
  panel.addEventListener('change',later);
  panel.addEventListener('click',later);
  skinSteps();
